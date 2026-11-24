@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/ory/x/stringslice"
+
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"
 )
@@ -195,6 +197,28 @@ func NewErrorValidationConstGeneric() *Message {
 	}
 }
 
+func NewErrorValidationEmail(value string) *Message {
+	return &Message{
+		ID:   ErrorValidationEmail,
+		Text: "Enter a valid email address",
+		Type: Error,
+		Context: context(map[string]any{
+			"value": value,
+		}),
+	}
+}
+
+func NewErrorValidationPhone(value string) *Message {
+	return &Message{
+		ID:   ErrorValidationPhone,
+		Text: "Enter a valid phone number",
+		Type: Error,
+		Context: context(map[string]any{
+			"value": value,
+		}),
+	}
+}
+
 func NewErrorValidationPasswordPolicyViolationGeneric(reason string) *Message {
 	return &Message{
 		ID:   ErrorValidationPasswordPolicyViolationGeneric,
@@ -235,6 +259,14 @@ func NewErrorValidationPasswordMaxLength(maxLength, actualLength int) *Message {
 			"max_length":    maxLength,
 			"actual_length": actualLength,
 		}),
+	}
+}
+
+func NewErrorValidationPasswordNewSameAsOld() *Message {
+	return &Message{
+		ID:   ErrorValidationPasswordNewSameAsOld,
+		Text: "The new password must be different from the old password.",
+		Type: Error,
 	}
 }
 
@@ -280,7 +312,11 @@ func NewErrorValidationDuplicateCredentialsWithHints(availableCredentialTypes []
 	}
 	oidcProviders := make([]string, 0, len(availableOIDCProviders))
 	for _, provider := range availableOIDCProviders {
-		oidcProviders = append(oidcProviders, cases.Title(language.English).String(provider))
+		if strings.ContainsAny(provider, "{}") {
+			oidcProviders = append(oidcProviders, provider)
+		} else {
+			oidcProviders = append(oidcProviders, cases.Title(language.English).String(provider))
+		}
 	}
 
 	reason := fmt.Sprintf("You tried signing in with %s which is already in use by another account.", identifier)
@@ -290,7 +326,7 @@ func NewErrorValidationDuplicateCredentialsWithHints(availableCredentialTypes []
 			switch cred {
 			case "password":
 				humanReadable = append(humanReadable, "your password")
-			case "oidc":
+			case "oidc", "saml":
 				humanReadable = append(humanReadable, "social sign in")
 			case "webauthn":
 				humanReadable = append(humanReadable, "your passkey or a security key")
@@ -303,6 +339,8 @@ func NewErrorValidationDuplicateCredentialsWithHints(availableCredentialTypes []
 			// also our example message generation tool runs into this case
 			humanReadable = append(humanReadable, availableCredentialTypes...)
 		}
+
+		humanReadable = stringslice.Unique(humanReadable)
 
 		// Final format: "You can sign in using foo, bar, or baz."
 		if len(humanReadable) > 1 {

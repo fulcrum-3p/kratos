@@ -7,13 +7,13 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"regexp"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/cockroachdb/cockroach-go/v2/testserver"
-	"github.com/gobuffalo/pop/v6"
-	"github.com/gobuffalo/pop/v6/logging"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -22,15 +22,14 @@ import (
 	continuity "github.com/ory/kratos/continuity/test"
 	"github.com/ory/kratos/corpx"
 	courier "github.com/ory/kratos/courier/test"
-	"github.com/ory/kratos/driver"
 	"github.com/ory/kratos/driver/config"
 	ri "github.com/ory/kratos/identity"
 	identity "github.com/ory/kratos/identity/test"
-	"github.com/ory/kratos/internal"
-	"github.com/ory/kratos/internal/testhelpers"
 	"github.com/ory/kratos/persistence/sql"
 	"github.com/ory/kratos/persistence/sql/batch"
 	sqltesthelpers "github.com/ory/kratos/persistence/sql/testhelpers"
+	"github.com/ory/kratos/pkg"
+	"github.com/ory/kratos/pkg/testhelpers"
 	"github.com/ory/kratos/schema"
 	errorx "github.com/ory/kratos/selfservice/errorx/test"
 	lf "github.com/ory/kratos/selfservice/flow/login"
@@ -44,7 +43,10 @@ import (
 	link "github.com/ory/kratos/selfservice/strategy/link/test"
 	session "github.com/ory/kratos/session/test"
 	"github.com/ory/kratos/x"
-	"github.com/ory/kratos/x/xsql"
+	"github.com/ory/pop/v6"
+	"github.com/ory/pop/v6/logging"
+	"github.com/ory/x/dbal"
+	"github.com/ory/x/popx"
 	"github.com/ory/x/sqlcon"
 	"github.com/ory/x/sqlcon/dockertest"
 	"github.com/ory/x/sqlxx"
@@ -56,12 +58,10 @@ func init() {
 	pop.SetNowFunc(func() time.Time {
 		return time.Now().UTC().Round(time.Second)
 	})
-	// pop.Debug = true
 }
 
 func TestMain(m *testing.M) {
-	m.Run()
-	dockertest.KillAllTestDatabases()
+	os.Exit(m.Run())
 }
 
 func pl(t testing.TB) func(lvl logging.Level, s string, args ...interface{}) {
@@ -93,19 +93,19 @@ func pl(t testing.TB) func(lvl logging.Level, s string, args ...interface{}) {
 	}
 }
 
-func createCleanDatabases(t testing.TB) map[string]*driver.RegistryDefault {
+func createCleanDatabases(t testing.TB) map[string]string {
 	conns := map[string]string{
-		"sqlite": "sqlite://file:" + t.TempDir() + "/db.sqlite?_fk=true&max_conns=1&lock=false",
+		"sqlite": dbal.NewSQLiteTestDatabase(t),
 	}
+	connsMtx := sync.Mutex{}
 
-	var l sync.Mutex
 	if !testing.Short() {
 		funcs := map[string]func(t testing.TB) string{
 			"postgres": func(t testing.TB) string {
 				return dockertest.RunTestPostgreSQLWithVersion(t, "16")
 			},
 			"mysql": func(t testing.TB) string {
-				return dockertest.RunTestMySQLWithVersion(t, "8.0")
+				return dockertest.RunTestMySQLWithVersion(t, "8.4")
 			},
 			"cockroach": newLocalTestCRDBServer,
 		}
@@ -117,32 +117,39 @@ func createCleanDatabases(t testing.TB) map[string]*driver.RegistryDefault {
 			go func(s string, f func(t testing.TB) string) {
 				defer wg.Done()
 				db := f(t)
-				l.Lock()
+				connsMtx.Lock()
 				conns[s] = db
-				l.Unlock()
+				connsMtx.Unlock()
 			}(k, f)
 		}
 
 		wg.Wait()
 	}
 
-	ps := make(map[string]*driver.RegistryDefault, len(conns))
+	ps := make(map[string]string, len(conns))
+	psMtx := sync.Mutex{}
+
 	var wg sync.WaitGroup
 	wg.Add(len(conns))
 	for name, dsn := range conns {
 		go func(name, dsn string) {
 			defer wg.Done()
-			t.Logf("Connecting to %s: %s", name, dsn)
-			_, reg := internal.NewRegistryDefaultWithDSN(t, dsn)
-			p := reg.Persister().(*sql.Persister)
 
-			t.Logf("Cleaning up %s", name)
-			_ = os.Remove("migrations/schema.sql")
-			xsql.CleanSQL(t, p.Connection(context.Background()))
-			t.Cleanup(func() {
-				xsql.CleanSQL(t, p.Connection(context.Background()))
-				_ = os.Remove("migrations/schema.sql")
-			})
+			if name != "sqlite" {
+				require.EventuallyWithT(t, func(t *assert.CollectT) {
+					c, err := pop.NewConnection(&pop.ConnectionDetails{URL: dsn})
+					require.NoError(t, err)
+					require.NoError(t, c.Open())
+					dbName := "testdb" + strings.ReplaceAll(x.NewUUID().String(), "-", "")
+					require.NoError(t, c.RawQuery("CREATE DATABASE "+dbName).Exec())
+					dsn = regexp.MustCompile(`/[a-z0-9]+\?`).ReplaceAllString(dsn, "/"+dbName+"?")
+				}, 20*time.Second, 100*time.Millisecond)
+			}
+
+			t.Logf("Connecting to %s: %s", name, dsn)
+
+			_, reg := pkg.NewRegistryDefaultWithDSN(t, dsn)
+			p := reg.Persister().(*sql.Persister)
 
 			t.Logf("Applying %s migrations", name)
 			pop.SetLogger(pl(t))
@@ -152,9 +159,9 @@ func createCleanDatabases(t testing.TB) map[string]*driver.RegistryDefault {
 			require.NoError(t, err)
 			require.False(t, status.HasPending())
 
-			l.Lock()
-			ps[name] = reg
-			l.Unlock()
+			psMtx.Lock()
+			ps[name] = dsn
+			psMtx.Unlock()
 
 			t.Logf("Database %s initialized successfully", name)
 		}(name, dsn)
@@ -170,26 +177,24 @@ func TestPersister(t *testing.T) {
 	conns := createCleanDatabases(t)
 	ctx := testhelpers.WithDefaultIdentitySchema(context.Background(), "file://./stub/identity.schema.json")
 
-	for name, reg := range conns {
+	for name, dsn := range conns {
 		t.Run(fmt.Sprintf("database=%s", name), func(t *testing.T) {
 			t.Parallel()
 
-			_, p := testhelpers.NewNetwork(t, ctx, reg.Persister())
-
-			t.Logf("DSN: %s", reg.Config().DSN(ctx))
+			t.Logf("DSN: %s", dsn)
 
 			t.Run("racy identity creation", func(t *testing.T) {
 				t.Parallel()
 
 				var wg sync.WaitGroup
 
-				_, ps := testhelpers.NewNetwork(t, ctx, reg.Persister())
-
 				for i := range 10 {
 					wg.Add(1)
 					go func() {
 						defer wg.Done()
 
+						_, reg := pkg.NewRegistryDefaultWithDSN(t, dsn)
+						_, ps := testhelpers.NewNetwork(t, ctx, reg.Persister())
 						id := ri.NewIdentity("")
 						id.SetCredentials(ri.CredentialsTypePassword, ri.Credentials{
 							Type:        ri.CredentialsTypePassword,
@@ -207,6 +212,8 @@ func TestPersister(t *testing.T) {
 
 			t.Run("case=credential types exist", func(t *testing.T) {
 				t.Parallel()
+				_, reg := pkg.NewRegistryDefaultWithDSN(t, dsn)
+				_, p := testhelpers.NewNetwork(t, ctx, reg.Persister())
 				for _, ct := range []ri.CredentialsType{ri.CredentialsTypeOIDC, ri.CredentialsTypePassword} {
 					require.NoError(t, p.(*sql.Persister).Connection(context.Background()).Where("name = ?", ct).First(&ri.CredentialsTypeTable{}))
 				}
@@ -214,59 +221,91 @@ func TestPersister(t *testing.T) {
 
 			t.Run("contract=identity.TestPool", func(t *testing.T) {
 				t.Parallel()
+				_, reg := pkg.NewRegistryDefaultWithDSN(t, dsn)
+				_, p := testhelpers.NewNetwork(t, ctx, reg.Persister())
 				identity.TestPool(ctx, p, reg.IdentityManager(), name)(t)
 			})
 			t.Run("contract=registration.TestFlowPersister", func(t *testing.T) {
 				t.Parallel()
+				_, reg := pkg.NewRegistryDefaultWithDSN(t, dsn)
+				_, p := testhelpers.NewNetwork(t, ctx, reg.Persister())
 				registration.TestFlowPersister(ctx, p)(t)
 			})
 			t.Run("contract=errorx.TestPersister", func(t *testing.T) {
 				t.Parallel()
+				_, reg := pkg.NewRegistryDefaultWithDSN(t, dsn)
+				_, p := testhelpers.NewNetwork(t, ctx, reg.Persister())
 				errorx.TestPersister(ctx, p)(t)
 			})
 			t.Run("contract=login.TestFlowPersister", func(t *testing.T) {
 				t.Parallel()
+				_, reg := pkg.NewRegistryDefaultWithDSN(t, dsn)
+				_, p := testhelpers.NewNetwork(t, ctx, reg.Persister())
 				login.TestFlowPersister(ctx, p)(t)
 			})
 			t.Run("contract=settings.TestFlowPersister", func(t *testing.T) {
 				t.Parallel()
+				_, reg := pkg.NewRegistryDefaultWithDSN(t, dsn)
+				_, p := testhelpers.NewNetwork(t, ctx, reg.Persister())
 				settings.TestFlowPersister(ctx, p)(t)
 			})
 			t.Run("contract=session.TestPersister", func(t *testing.T) {
-				t.Parallel()
+				// Don't run this in parallel on SQLite as it causes table locks.
+				if name != "sqlite" {
+					t.Parallel()
+				}
+				_, reg := pkg.NewRegistryDefaultWithDSN(t, dsn)
+				_, p := testhelpers.NewNetwork(t, ctx, reg.Persister())
 				session.TestPersister(ctx, reg.Config(), p)(t)
 			})
 			t.Run("contract=sessiontokenexchange.TestPersister", func(t *testing.T) {
 				t.Parallel()
+				_, reg := pkg.NewRegistryDefaultWithDSN(t, dsn)
+				_, p := testhelpers.NewNetwork(t, ctx, reg.Persister())
 				sessiontokenexchange.TestPersister(ctx, p)(t)
 			})
 			t.Run("contract=courier.TestPersister", func(t *testing.T) {
 				t.Parallel()
+
+				_, reg := pkg.NewRegistryDefaultWithDSN(t, dsn)
+				_, p := testhelpers.NewNetwork(t, ctx, reg.Persister())
 				upsert, insert := sqltesthelpers.DefaultNetworkWrapper(p)
 				courier.TestPersister(ctx, upsert, insert)(t)
 			})
 			t.Run("contract=verification.TestFlowPersister", func(t *testing.T) {
 				t.Parallel()
+				_, reg := pkg.NewRegistryDefaultWithDSN(t, dsn)
+				_, p := testhelpers.NewNetwork(t, ctx, reg.Persister())
 				verification.TestFlowPersister(ctx, p)(t)
 			})
 			t.Run("contract=recovery.TestFlowPersister", func(t *testing.T) {
 				t.Parallel()
+				_, reg := pkg.NewRegistryDefaultWithDSN(t, dsn)
+				_, p := testhelpers.NewNetwork(t, ctx, reg.Persister())
 				recovery.TestFlowPersister(ctx, p)(t)
 			})
 			t.Run("contract=link.TestPersister", func(t *testing.T) {
 				t.Parallel()
+				_, reg := pkg.NewRegistryDefaultWithDSN(t, dsn)
+				_, p := testhelpers.NewNetwork(t, ctx, reg.Persister())
 				link.TestPersister(ctx, p)(t)
 			})
 			t.Run("contract=code.TestPersister", func(t *testing.T) {
 				t.Parallel()
+				_, reg := pkg.NewRegistryDefaultWithDSN(t, dsn)
+				_, p := testhelpers.NewNetwork(t, ctx, reg.Persister())
 				code.TestPersister(ctx, p)(t)
 			})
 			t.Run("contract=continuity.TestPersister", func(t *testing.T) {
 				t.Parallel()
+				_, reg := pkg.NewRegistryDefaultWithDSN(t, dsn)
+				_, p := testhelpers.NewNetwork(t, ctx, reg.Persister())
 				continuity.TestPersister(ctx, p)(t)
 			})
 			t.Run("contract=batch.TestPersister", func(t *testing.T) {
 				t.Parallel()
+				_, reg := pkg.NewRegistryDefaultWithDSN(t, dsn)
+				_, p := testhelpers.NewNetwork(t, ctx, reg.Persister())
 				batch.TestPersister(ctx, reg.Tracer(ctx), p)(t)
 			})
 		})
@@ -287,7 +326,7 @@ func getErr(args ...interface{}) error {
 func TestPersister_Transaction(t *testing.T) {
 	t.Parallel()
 
-	_, reg := internal.NewFastRegistryWithMocks(t)
+	_, reg := pkg.NewFastRegistryWithMocks(t)
 	p := reg.Persister()
 
 	t.Run("case=should not create identity because callback returned error", func(t *testing.T) {
@@ -299,7 +338,7 @@ func TestPersister_Transaction(t *testing.T) {
 		errMessage := "failing because why not"
 		err := p.Transaction(context.Background(), func(_ context.Context, connection *pop.Connection) error {
 			require.NoError(t, connection.Create(i))
-			return errors.Errorf(errMessage)
+			return errors.New(errMessage)
 		})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), errMessage)
@@ -315,10 +354,10 @@ func TestPersister_Transaction(t *testing.T) {
 			ID: x.NewUUID(),
 		}
 		err := c.Transaction(func(tx *pop.Connection) error {
-			ctx := sql.WithTransaction(context.Background(), tx)
+			ctx := popx.WithTransaction(context.Background(), tx)
 			require.NoError(t, p.CreateLoginFlow(ctx, lr), "%+v", lr)
 			require.NoError(t, getErr(p.GetLoginFlow(ctx, lr.ID)), "%+v", lr)
-			return errors.Errorf(errMessage)
+			return errors.New(errMessage)
 		})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), errMessage)
@@ -334,9 +373,8 @@ func Benchmark_BatchCreateIdentities(b *testing.B) {
 	batchSizes := []int{1, 10, 100, 500, 800, 900, 1000, 2000, 3000}
 	parallelRequests := []int{1, 4, 8, 16}
 
-	for name := range conns {
-		name := name
-		reg := conns[name]
+	for name, dsn := range conns {
+		_, reg := pkg.NewRegistryDefaultWithDSN(b, dsn)
 		b.Run(fmt.Sprintf("database=%s", name), func(b *testing.B) {
 			conf := reg.Config()
 			_, p := testhelpers.NewNetwork(b, ctx, reg.Persister())
@@ -388,7 +426,7 @@ func Benchmark_BatchCreateIdentities(b *testing.B) {
 }
 
 func newLocalTestCRDBServer(t testing.TB) string {
-	ts, err := testserver.NewTestServer(testserver.CustomVersionOpt("23.1.13"))
+	ts, err := testserver.NewTestServer(testserver.CustomVersionOpt("v25.4.1"))
 	require.NoError(t, err)
 	t.Cleanup(ts.Stop)
 

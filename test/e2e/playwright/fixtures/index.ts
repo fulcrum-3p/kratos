@@ -18,7 +18,11 @@ import { SessionWithResponse } from "../types"
 import { retryOptions } from "../lib/request"
 import promiseRetry from "promise-retry"
 import { Protocol } from "playwright-core/types/protocol"
-import { createIdentityWithPassword } from "../actions/identity"
+import {
+  createIdentityWithEmail,
+  createIdentityWithPassword,
+} from "../actions/identity"
+import { randomBytes } from "crypto"
 
 // from https://stackoverflow.com/questions/61132262/typescript-deep-partial
 type DeepPartial<T> = T extends object
@@ -29,6 +33,7 @@ type DeepPartial<T> = T extends object
 
 type TestFixtures = {
   identity: { oryIdentity: Identity; email: string; password: string }
+  identityWithoutPassword: { oryIdentity: Identity; email: string }
   configOverride: DeepPartial<OryKratosConfiguration>
   config: OryKratosConfiguration
   virtualAuthenticatorOptions: Partial<Protocol.WebAuthn.VirtualAuthenticatorOptions>
@@ -52,20 +57,27 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
     async ({ request, configOverride }, use) => {
       const configToWrite = merge(default_config, configOverride)
 
-      const resp = await request.get("http://localhost:4434/health/config")
-
-      const configRevision = await resp.body()
-
+      const revision = randomBytes(16).toString("hex")
       const fileDirectory = __dirname + "/../.."
-
       await writeFile(
         fileDirectory + "/playwright/kratos.config.json",
-        JSON.stringify(configToWrite, null, 2),
+        JSON.stringify(
+          {
+            ...configToWrite,
+            // Forces a new hash, even if the config was not changed.
+            revision,
+          },
+          null,
+          2,
+        ),
       )
+
       await expect(async () => {
-        const resp = await request.get("http://localhost:4434/health/config")
-        const updatedRevision = await resp.body()
-        expect(updatedRevision).not.toBe(configRevision)
+        const resp = await request.get(
+          "http://localhost:4434/admin/health/config",
+        )
+        const updatedRevision = (await resp.body()).toString()
+        expect(updatedRevision).toBe(revision)
       }).toPass()
 
       await use(configToWrite)
@@ -117,6 +129,18 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
       oryIdentity,
       email,
       password,
+    })
+  },
+  identityWithoutPassword: async ({ request }, use, i) => {
+    const { identity: oryIdentity, email } =
+      await createIdentityWithEmail(request)
+    i.attach("identity", {
+      body: JSON.stringify(oryIdentity, null, 2),
+      contentType: "application/json",
+    })
+    await use({
+      oryIdentity,
+      email,
     })
   },
   kratosAdminURL: ["http://localhost:4434", { option: true, scope: "worker" }],

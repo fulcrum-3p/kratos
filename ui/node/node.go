@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -17,18 +18,18 @@ import (
 	"github.com/ory/kratos/schema"
 
 	"github.com/ory/kratos/text"
-	"github.com/ory/x/stringslice"
 )
 
 // swagger:enum UiNodeType
 type UiNodeType string
 
 const (
-	Text   UiNodeType = "text"
-	Input  UiNodeType = "input"
-	Image  UiNodeType = "img"
-	Anchor UiNodeType = "a"
-	Script UiNodeType = "script"
+	Text     UiNodeType = "text"
+	Input    UiNodeType = "input"
+	Image    UiNodeType = "img"
+	Anchor   UiNodeType = "a"
+	Script   UiNodeType = "script"
+	Division UiNodeType = "div"
 )
 
 func (t UiNodeType) String() string {
@@ -50,6 +51,8 @@ const (
 	WebAuthnGroup        UiNodeGroup = "webauthn"
 	PasskeyGroup         UiNodeGroup = "passkey"
 	IdentifierFirstGroup UiNodeGroup = "identifier_first"
+	CaptchaGroup         UiNodeGroup = "captcha" // Available in OEL
+	SAMLGroup            UiNodeGroup = "saml"    // Available in OEL
 )
 
 func (g UiNodeGroup) String() string {
@@ -153,10 +156,21 @@ func (n Nodes) Find(id string) *Node {
 	return nil
 }
 
+func (n Nodes) FindAll(id string) []Node {
+	var nodes []Node
+	for _, nn := range n {
+		if nn.ID() == id {
+			nodes = append(nodes, *nn)
+		}
+	}
+
+	return nodes
+}
+
 func (n Nodes) Reset(exclude ...string) {
 	for k, nn := range n {
 		nn.Messages = nil
-		if !stringslice.Has(exclude, nn.ID()) {
+		if !slices.Contains(exclude, nn.ID()) {
 			nn.Reset()
 		}
 		n[k] = nn
@@ -165,7 +179,7 @@ func (n Nodes) Reset(exclude ...string) {
 
 func (n Nodes) ResetNodes(reset ...string) {
 	for k, nn := range n {
-		if stringslice.Has(reset, nn.ID()) {
+		if slices.Contains(reset, nn.ID()) {
 			nn.Reset()
 		}
 		n[k] = nn
@@ -283,7 +297,8 @@ func (n Nodes) SortBySchema(ctx context.Context, opts ...SortOption) error {
 		a := n[i]
 		b := n[j]
 
-		if a.Group == b.Group {
+		if a.Group == b.Group ||
+			(a.Group == "default" && b.Group == "password") || (b.Group == "default" && a.Group == "password") {
 			pa, pb := getKeyPosition(a), getKeyPosition(b)
 			if pa < pb {
 				return true
@@ -320,6 +335,50 @@ func (n *Nodes) Remove(ids ...string) {
 		}
 	}
 	*n = r
+}
+
+// RemoveGroup removes all nodes belonging to a specific group.
+func (n *Nodes) RemoveGroup(group UiNodeGroup) {
+	if n == nil {
+		return
+	}
+
+	var r Nodes
+	for k, v := range *n {
+		if (*n)[k] != nil && string((*n)[k].Group) != string(group) {
+			r = append(r, v)
+		}
+	}
+	*n = r
+}
+
+// RemoveGroup removes all nodes belonging to a set of groups.
+func (n *Nodes) RemoveGroups(group ...UiNodeGroup) {
+	if n == nil {
+		return
+	}
+
+	for _, g := range group {
+		n.RemoveGroup(g)
+	}
+}
+
+// ClearTransientNodes removes all nodes that belong to transient groups.
+func (n *Nodes) ClearTransientNodes() {
+	n.RemoveGroups(
+		DefaultGroup,
+		PasswordGroup,
+		OpenIDConnectGroup,
+		ProfileGroup,
+		LinkGroup,
+		CodeGroup,
+		TOTPGroup,
+		LookupGroup,
+		WebAuthnGroup,
+		PasskeyGroup,
+		IdentifierFirstGroup,
+		SAMLGroup,
+	)
 }
 
 // Upsert updates or appends a node.
@@ -360,7 +419,7 @@ func (n *Nodes) RemoveMatching(node *Node) {
 		return
 	}
 
-	var r Nodes
+	r := Nodes{}
 	for k, v := range *n {
 		if !(*n)[k].Matches(node) {
 			r = append(r, v)
@@ -409,6 +468,10 @@ func (n *Node) UnmarshalJSON(data []byte) error {
 		attr = &ScriptAttributes{
 			NodeType: Script,
 		}
+	case Division:
+		attr = &DivisionAttributes{
+			NodeType: Division,
+		}
 	default:
 		return fmt.Errorf("unexpected node type: %s", t)
 	}
@@ -447,6 +510,9 @@ func (n *Node) MarshalJSON() ([]byte, error) {
 		case *ScriptAttributes:
 			t = Script
 			attr.NodeType = Script
+		case *DivisionAttributes:
+			t = Division
+			attr.NodeType = Division
 		default:
 			return nil, errors.WithStack(fmt.Errorf("unknown node type: %T", n.Attributes))
 		}
