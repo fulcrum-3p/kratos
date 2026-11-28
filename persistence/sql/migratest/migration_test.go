@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"github.com/bradleyjkemp/cupaloy/v2"
 	"github.com/sirupsen/logrus"
@@ -78,6 +79,100 @@ func TestMigrations_Postgres(t *testing.T) {
 	}
 	t.Parallel()
 	testDatabase(t, "postgres", dockertest.ConnectPop(t, dockertest.RunTestPostgreSQLWithVersion(t, "16")))
+}
+
+func TestPostgresNullTenantBackfillRetry(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping testing in short mode")
+	}
+	t.Parallel()
+
+	admin := dockertest.ConnectPop(t, dockertest.RunTestPostgreSQLWithVersion(t, "16"))
+	dbName := "testdb" + strings.ReplaceAll(x.NewUUID().String(), "-", "")
+	require.NoError(t, admin.RawQuery("CREATE DATABASE "+dbName).Exec())
+	url := regexp.MustCompile(`/[a-z0-9]+\?`).ReplaceAllString(admin.URL(), "/"+dbName+"?")
+	c, err := pop.NewConnection(&pop.ConnectionDetails{URL: url})
+	require.NoError(t, err)
+	require.NoError(t, c.Open())
+	t.Cleanup(func() {
+		assert.NoError(t, c.Close())
+		assert.NoError(t, admin.RawQuery("DROP DATABASE "+dbName).Exec())
+		assert.NoError(t, admin.Close())
+	})
+
+	fixtures := fstest.MapFS{
+		"20251104000000000000_testdata.postgres.sql": &fstest.MapFile{Data: []byte(`
+			INSERT INTO networks (id, created_at, updated_at)
+			VALUES ('11111111-1111-1111-1111-111111111111', now(), now());
+			INSERT INTO identities (id, schema_id, traits, created_at, updated_at)
+			VALUES ('22222222-2222-2222-2222-222222222222', 'default', '{}', now(), now());
+			INSERT INTO identity_credentials
+				(id, config, identity_credential_type_id, identity_id, created_at, updated_at)
+			SELECT '33333333-3333-3333-3333-333333333333', '{}', id,
+				'22222222-2222-2222-2222-222222222222', now(), now()
+			FROM identity_credential_types WHERE name = 'password';
+			INSERT INTO identity_credential_identifiers
+				(id, identifier, identity_credential_id, identity_credential_type_id, nid, created_at, updated_at)
+			SELECT '44444444-4444-4444-4444-444444444444', 'null@example.test',
+				'33333333-3333-3333-3333-333333333333', id, NULL, now(), now()
+			FROM identity_credential_types WHERE name = 'password';
+			INSERT INTO identity_credential_identifiers
+				(id, identifier, identity_credential_id, identity_credential_type_id, nid, created_at, updated_at)
+			SELECT '55555555-5555-5555-5555-555555555555', 'mismatch@example.test',
+				'33333333-3333-3333-3333-333333333333', id,
+				'11111111-1111-1111-1111-111111111111', now(), now()
+			FROM identity_credential_types WHERE name = 'password';
+			INSERT INTO identities (id, schema_id, traits, nid, created_at, updated_at)
+			VALUES ('66666666-6666-6666-6666-666666666666', 'default', '{}',
+				'11111111-1111-1111-1111-111111111111', now(), now());
+			INSERT INTO identity_credentials
+				(id, config, identity_credential_type_id, identity_id, created_at, updated_at)
+			SELECT '77777777-7777-7777-7777-777777777777', '{}', id,
+				'66666666-6666-6666-6666-666666666666', now(), now()
+			FROM identity_credential_types WHERE name = 'password';
+			INSERT INTO identity_credential_identifiers
+				(id, identifier, identity_credential_id, identity_credential_type_id, created_at, updated_at)
+			SELECT '88888888-8888-8888-8888-888888888888', 'identity-mismatch@example.test',
+				'77777777-7777-7777-7777-777777777777', id, now(), now()
+			FROM identity_credential_types WHERE name = 'password';
+		`)},
+	}
+	box, err := popx.NewMigrationBox(
+		fsx.Merge(sql.Migrations, networkx.Migrations),
+		c, logrusx.New("", "", logrusx.ForceLevel(logrus.WarnLevel)),
+		popx.WithGoMigrations(gomigrations.All),
+		popx.WithTestdata(t, fixtures),
+	)
+	require.NoError(t, err)
+	ctx := context.Background()
+	require.ErrorContains(t, box.Up(ctx), `contains null values`)
+
+	var count int
+	require.NoError(t, c.Store.SQLDB().QueryRow(
+		"SELECT count(*) FROM schema_migration WHERE version IN ('20251105000000000001', '20251105000000000002')",
+	).Scan(&count))
+	require.Equal(t, 2, count)
+	require.NoError(t, c.Store.SQLDB().QueryRow(
+		"SELECT count(*) FROM identity_credential_identifiers WHERE identity_id IS NULL",
+	).Scan(&count))
+	require.Equal(t, 3, count, "the failed constraint migration must roll back its repair")
+
+	require.NoError(t, c.RawQuery(
+		"UPDATE identity_credential_identifiers SET nid = NULL WHERE id = '55555555-5555-5555-5555-555555555555'",
+	).Exec())
+	require.NoError(t, c.RawQuery(
+		"UPDATE identities SET nid = NULL WHERE id = '66666666-6666-6666-6666-666666666666'",
+	).Exec())
+	require.NoError(t, box.Up(ctx))
+	require.NoError(t, box.Up(ctx))
+	require.NoError(t, c.Store.SQLDB().QueryRow(
+		"SELECT count(*) FROM identity_credential_identifiers WHERE identity_id = '22222222-2222-2222-2222-222222222222'",
+	).Scan(&count))
+	require.Equal(t, 2, count)
+	require.NoError(t, c.Store.SQLDB().QueryRow(
+		"SELECT count(*) FROM identity_credential_identifiers WHERE identity_id = '66666666-6666-6666-6666-666666666666'",
+	).Scan(&count))
+	require.Equal(t, 1, count)
 }
 
 func TestMigrations_Mysql(t *testing.T) {
