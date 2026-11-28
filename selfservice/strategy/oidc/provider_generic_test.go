@@ -6,13 +6,19 @@ package oidc_test
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"testing"
+	"time"
 
+	"github.com/golang-jwt/jwt/v4"
+	"github.com/ory/herodot"
 	"github.com/ory/kratos/driver"
 	"github.com/ory/kratos/driver/config"
 	"github.com/ory/kratos/pkg"
 	"github.com/ory/kratos/selfservice/strategy/oidc"
+	"github.com/rakutentech/jwk-go/jwk"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -66,6 +72,67 @@ func TestProviderGenericOIDC_NonceValidation(t *testing.T) {
 			skipper, ok := p.(oidc.NonceValidationSkipper)
 			require.True(t, ok)
 			assert.Equal(t, tc.skip, skipper.CanSkipNonce(&oidc.Claims{Nonce: tc.nonce}))
+		})
+	}
+}
+
+func TestProviderGenericOIDC_IDToken(t *testing.T) {
+	var issuer string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			assert.NoError(t, json.NewEncoder(w).Encode(map[string]string{
+				"issuer": issuer, "jwks_uri": issuer + "/keys",
+			}))
+		case "/keys":
+			_, err := w.Write(publicJWKS)
+			assert.NoError(t, err)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	issuer = server.URL
+
+	key := &jwk.KeySpec{}
+	require.NoError(t, json.Unmarshal(rawKey, key))
+	_, reg := pkg.NewVeryFastRegistryWithoutDB(t)
+	provider := oidc.NewProviderGenericOIDC(&oidc.Configuration{
+		ClientID: "client", IssuerURL: issuer, RequireNonce: true,
+	}, reg)
+	strategy := &oidc.Strategy{}
+
+	for _, tc := range []struct {
+		name, audience, tokenNonce, requestNonce string
+		expiry                                   time.Time
+		wantErr                                  string
+	}{
+		{name: "valid", audience: "client", tokenNonce: "nonce", requestNonce: "nonce", expiry: time.Now().Add(time.Hour)},
+		{name: "wrong audience", audience: "other", tokenNonce: "nonce", requestNonce: "nonce", expiry: time.Now().Add(time.Hour), wantErr: "Could not verify id_token"},
+		{name: "expired", audience: "client", tokenNonce: "nonce", requestNonce: "nonce", expiry: time.Now().Add(-time.Hour), wantErr: "Could not verify id_token"},
+		{name: "missing token nonce", audience: "client", requestNonce: "nonce", expiry: time.Now().Add(time.Hour), wantErr: "No nonce was included"},
+		{name: "missing request nonce", audience: "client", tokenNonce: "nonce", expiry: time.Now().Add(time.Hour), wantErr: "No nonce was provided"},
+		{name: "mismatched nonce", audience: "client", tokenNonce: "nonce", requestNonce: "other", expiry: time.Now().Add(time.Hour), wantErr: "supplied nonce does not match"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claims := jwt.MapClaims{"iss": issuer, "sub": "user", "aud": tc.audience, "exp": tc.expiry.Unix()}
+			if tc.tokenNonce != "" {
+				claims["nonce"] = tc.tokenNonce
+			}
+			token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+			token.Header["kid"] = key.KeyID
+			signed, err := token.SignedString(key.Key)
+			require.NoError(t, err)
+			result, err := strategy.ProcessIDToken(httptest.NewRequest(http.MethodPost, "/", nil), provider, signed, tc.requestNonce)
+			if tc.wantErr != "" {
+				var responseErr *herodot.DefaultError
+				require.ErrorAs(t, err, &responseErr)
+				require.Contains(t, responseErr.Reason(), tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "user", result.Subject)
+			require.Equal(t, tc.tokenNonce, result.Nonce)
 		})
 	}
 }

@@ -1029,6 +1029,7 @@ func TestStrategy(t *testing.T) {
 				ClientSecret: invalid.ClientSecret,
 				IssuerURL:    remotePublic + "/",
 				Mapper:       "file://./stub/oidc.facebook.jsonnet",
+				RequireNonce: true,
 			},
 		)
 		oidc.RegisterTestProvider(t, "test-provider")
@@ -1057,17 +1058,19 @@ func TestStrategy(t *testing.T) {
 
 		for _, tc := range []testCase{
 			{
-				name:     "should fail if provider does not support id_token submission",
+				name:     "should reject an invalid id_token with the generic provider",
 				idToken:  "error",
 				provider: "valid",
 				expect: func(t *testing.T, res *http.Response, body []byte) {
-					require.Equal(t, "The provider generic does not support id_token verification", gjson.GetBytes(body, "error.reason").String(), "%s", body)
+					require.Equal(t, http.StatusForbidden, res.StatusCode, "%s", body)
+					require.Equal(t, "Could not verify id_token", gjson.GetBytes(body, "error.reason").String(), "%s", body)
 				},
 			},
 			{
 				name:    "should fail because id_token is invalid",
 				idToken: "error",
 				expect: func(t *testing.T, res *http.Response, body []byte) {
+					require.Equal(t, http.StatusForbidden, res.StatusCode, "%s", body)
 					require.Equal(t, "Could not verify id_token", gjson.GetBytes(body, "error.reason").String(), "%s", body)
 					require.Equal(t, "stub error", gjson.GetBytes(body, "error.message").String(), "%s", body)
 				},
@@ -1076,6 +1079,7 @@ func TestStrategy(t *testing.T) {
 				name:    "should fail because claims are invalid",
 				idToken: "{}",
 				expect: func(t *testing.T, res *http.Response, body []byte) {
+					require.Equal(t, http.StatusForbidden, res.StatusCode, "%s", body)
 					require.Equal(t, "The id_token claims were invalid", gjson.GetBytes(body, "error.reason").String(), "%s", body)
 				},
 			},
