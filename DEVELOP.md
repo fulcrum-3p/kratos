@@ -27,7 +27,7 @@ You need Go 1.16+ and, for the test suites:
 
 * Docker and Docker Compose
 * `make`
-* Node.js and npm
+* Node.js and npm (use the version specified in `.nvmrc`)
 
 You can develop Ory Kratos on Windows, but most guides assume a Unix shell such as `bash` or `zsh`.
 
