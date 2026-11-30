@@ -1,7 +1,8 @@
 // Copyright © 2023 Ory Corp
 // SPDX-License-Identifier: Apache-2.0
 
-import request from "request"
+import { request as httpRequest } from "http"
+import { request as httpsRequest } from "https"
 import { resolve } from "path"
 import urljoin from "url-join"
 import express from "express"
@@ -20,9 +21,28 @@ const proxy =
     if (prefix) {
       url = urljoin(base, prefix, req.url)
     }
-    req
-      .pipe(request(url, { followRedirect: false }).on("error", next))
-      .pipe(res)
+    const target = new URL(url)
+    const request = target.protocol === "https:" ? httpsRequest : httpRequest
+    const upstream = request(
+      target,
+      {
+        method: req.method,
+        headers: {
+          ...req.headers,
+          host: target.host,
+        },
+      },
+      (upstreamResponse) => {
+        res.writeHead(
+          upstreamResponse.statusCode || 502,
+          upstreamResponse.statusMessage,
+          upstreamResponse.headers,
+        )
+        upstreamResponse.pipe(res)
+      },
+    )
+    upstream.on("error", next)
+    req.pipe(upstream)
   }
 
 app.use(
