@@ -7,8 +7,11 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
+
+	"github.com/ory/x/reqlog"
 )
 
 func verifyToken(ctx context.Context, keySet oidc.KeySet, config *Configuration, rawIDToken, issuerURL string) (*Claims, error) {
@@ -19,7 +22,9 @@ func verifyToken(ctx context.Context, keySet oidc.KeySet, config *Configuration,
 		verifier := oidc.NewVerifier(issuerURL, keySet, &oidc.Config{
 			ClientID: aud,
 		})
+		t0 := time.Now()
 		token, err = verifier.Verify(ctx, rawIDToken)
+		reqlog.AccumulateExternalLatency(ctx, time.Since(t0))
 		if err != nil && strings.Contains(err.Error(), "oidc: expected audience") {
 			// The audience is not the one we expect, try the next one
 			continue
@@ -35,8 +40,19 @@ func verifyToken(ctx context.Context, keySet oidc.KeySet, config *Configuration,
 		return nil, fmt.Errorf("token audience didn't match allowed audiences: %+v %w", tokenAudiences, err)
 	}
 	claims := &Claims{}
+	var rawClaims map[string]any
+
+	if token == nil {
+		return nil, fmt.Errorf("token is nil")
+	}
+
 	if err := token.Claims(claims); err != nil {
 		return nil, err
 	}
+	if err = token.Claims(&rawClaims); err != nil {
+		return nil, err
+	}
+	claims.RawClaims = rawClaims
+
 	return claims, nil
 }

@@ -11,7 +11,7 @@ import (
 
 	"github.com/ory/kratos/driver"
 	"github.com/ory/kratos/driver/config"
-	"github.com/ory/kratos/internal"
+	"github.com/ory/kratos/pkg"
 	"github.com/ory/kratos/selfservice/strategy/oidc"
 
 	"github.com/stretchr/testify/assert"
@@ -50,9 +50,29 @@ func makeAuthCodeURL(t *testing.T, r *login.Flow, reg *driver.RegistryDefault) s
 	return c.AuthCodeURL("state", p.(oidc.OAuth2Provider).AuthCodeURLOptions(r)...)
 }
 
+func TestProviderGenericOIDC_NonceValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		requireNonce bool
+		nonce        string
+		skip         bool
+	}{
+		{name: "required nonce", requireNonce: true},
+		{name: "optional missing nonce", skip: true},
+		{name: "optional present nonce", nonce: "nonce"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := oidc.NewProviderGenericOIDC(&oidc.Configuration{RequireNonce: tc.requireNonce}, nil)
+			skipper, ok := p.(oidc.NonceValidationSkipper)
+			require.True(t, ok)
+			assert.Equal(t, tc.skip, skipper.CanSkipNonce(&oidc.Claims{Nonce: tc.nonce}))
+		})
+	}
+}
+
 func TestProviderGenericOIDC_AddAuthCodeURLOptions(t *testing.T) {
 	ctx := context.Background()
-	conf, reg := internal.NewFastRegistryWithMocks(t)
+	conf, reg := pkg.NewFastRegistryWithMocks(t)
 	conf.MustSet(ctx, config.ViperKeyPublicBaseURL, "https://ory.sh")
 	t.Run("case=redirectURI is public base url", func(t *testing.T) {
 		r := &login.Flow{ID: x.NewUUID(), Refresh: true}

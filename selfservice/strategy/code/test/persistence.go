@@ -11,22 +11,20 @@ import (
 	"testing"
 	"time"
 
-	confighelpers "github.com/ory/kratos/driver/config/testhelpers"
-
-	"github.com/ory/kratos/internal/testhelpers"
-	"github.com/ory/kratos/persistence"
-	"github.com/ory/kratos/selfservice/flow"
-	"github.com/ory/kratos/selfservice/strategy/code"
-	"github.com/ory/x/randx"
-
 	"github.com/go-faker/faker/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/ory/kratos/driver/config"
 	"github.com/ory/kratos/identity"
+	"github.com/ory/kratos/persistence"
+	"github.com/ory/kratos/pkg/testhelpers"
+	"github.com/ory/kratos/selfservice/flow"
 	"github.com/ory/kratos/selfservice/flow/recovery"
+	"github.com/ory/kratos/selfservice/strategy/code"
 	"github.com/ory/kratos/x"
+	"github.com/ory/x/contextx"
+	"github.com/ory/x/randx"
 )
 
 func TestPersister(ctx context.Context, p interface {
@@ -36,7 +34,7 @@ func TestPersister(ctx context.Context, p interface {
 	return func(t *testing.T) {
 		nid, p := testhelpers.NewNetworkUnlessExisting(t, ctx, p)
 
-		ctx := confighelpers.WithConfigValue(ctx, config.ViperKeySecretsDefault, []string{"secret-a", "secret-b"})
+		ctx := contextx.WithConfigValue(ctx, config.ViperKeySecretsDefault, []string{"secret-a", "secret-b"})
 
 		t.Run("code=recovery", func(t *testing.T) {
 			newRecoveryCodeDTO := func(t *testing.T, email string) (*code.CreateRecoveryCodeParams, *recovery.Flow, *identity.RecoveryAddress) {
@@ -49,7 +47,7 @@ func TestPersister(ctx context.Context, p interface {
 				var i identity.Identity
 				require.NoError(t, faker.FakeData(&i))
 
-				address := &identity.RecoveryAddress{Value: email, Via: identity.RecoveryAddressTypeEmail, IdentityID: i.ID}
+				address := &identity.RecoveryAddress{Value: email, Via: identity.AddressTypeEmail, IdentityID: i.ID}
 				i.RecoveryAddresses = append(i.RecoveryAddresses, *address)
 
 				require.NoError(t, p.CreateIdentity(ctx, &i))
@@ -108,11 +106,11 @@ func TestPersister(ctx context.Context, p interface {
 				require.NoError(t, err)
 
 				_, err = p.UseRecoveryCode(ctx, f.ID, dto.RawCode)
-				assert.Error(t, err)
+				require.ErrorIs(t, err, code.ErrCodeNotFound)
 			})
 
-			t.Run("case=should increment flow submit count and fail after too many tries", func(t *testing.T) {
-				dto, f, _ := newRecoveryCodeDTO(t, "submit-count@ory.sh")
+			t.Run("case=should increment flow submit count and fail after too many tries (default limit)", func(t *testing.T) {
+				dto, f, _ := newRecoveryCodeDTO(t, "submit-count-default-limit@ory.sh")
 				_, err := p.CreateRecoveryCode(ctx, dto)
 				require.NoError(t, err)
 
@@ -137,6 +135,41 @@ func TestPersister(ctx context.Context, p interface {
 
 				require.EqualValues(t, 50, wrongCode+tooOften, "all 50 attempts made")
 				require.LessOrEqual(t, wrongCode, int32(5), "max. 5 attempts have gone past the duplication check")
+
+				// Submit again, just to be sure
+				_, err = p.UseRecoveryCode(ctx, f.ID, "i-do-not-exist")
+				require.ErrorIs(t, err, code.ErrCodeSubmittedTooOften)
+			})
+
+			t.Run("case=should increment flow submit count and fail after too many tries (custom limit)", func(t *testing.T) {
+				limit := 2
+				ctx := contextx.WithConfigValue(ctx, config.ViperKeyCodeMaxSubmissions, limit)
+
+				dto, f, _ := newRecoveryCodeDTO(t, "submit-count-custom-limit@ory.sh")
+				_, err := p.CreateRecoveryCode(ctx, dto)
+				require.NoError(t, err)
+
+				var tooOften, wrongCode int32
+				var wg sync.WaitGroup
+				for range 50 {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						_, err := p.UseRecoveryCode(ctx, f.ID, "i-do-not-exist")
+						if !assert.Error(t, err) {
+							return
+						}
+						if errors.Is(err, code.ErrCodeSubmittedTooOften) {
+							atomic.AddInt32(&tooOften, 1)
+						} else {
+							atomic.AddInt32(&wrongCode, 1)
+						}
+					}()
+				}
+				wg.Wait()
+
+				require.EqualValues(t, 50, wrongCode+tooOften, "all 50 attempts made")
+				require.LessOrEqual(t, wrongCode, int32(limit), "max. %d attempts have gone past the duplication check", limit)
 
 				// Submit again, just to be sure
 				_, err = p.UseRecoveryCode(ctx, f.ID, "i-do-not-exist")

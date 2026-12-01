@@ -9,6 +9,10 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/ory/kratos/x/nosurfx"
+	"github.com/ory/x/httpx"
+	"github.com/ory/x/logrusx"
+
 	"github.com/ory/x/otelx"
 
 	"github.com/ory/jsonschema/v3"
@@ -38,11 +42,11 @@ var _ settings.Strategy = new(Strategy)
 
 type (
 	strategyDependencies interface {
-		x.CSRFProvider
-		x.CSRFTokenGeneratorProvider
-		x.WriterProvider
-		x.LoggingProvider
-		x.TracingProvider
+		nosurfx.CSRFProvider
+		nosurfx.CSRFTokenGeneratorProvider
+		httpx.WriterProvider
+		logrusx.Provider
+		otelx.Provider
 
 		config.Provider
 
@@ -64,24 +68,18 @@ type (
 		settings.HooksProvider
 
 		registration.FlowPersistenceProvider
+		registration.StrategyProvider
 
 		schema.IdentitySchemaProvider
 	}
-	Strategy struct {
-		d  strategyDependencies
-		dc *decoderx.HTTP
-	}
+	Strategy struct{ d strategyDependencies }
 )
 
-func NewStrategy(d any) *Strategy {
-	return &Strategy{d: d.(strategyDependencies), dc: decoderx.NewHTTP()}
-}
+func NewStrategy(d strategyDependencies) *Strategy { return &Strategy{d: d} }
 
 func (s *Strategy) SettingsStrategyID() string {
 	return settings.StrategyProfile
 }
-
-func (s *Strategy) RegisterSettingsRoutes(_ *x.RouterPublic) {}
 
 func (s *Strategy) PopulateSettingsMethod(ctx context.Context, r *http.Request, id *identity.Identity, f *settings.Flow) (err error) {
 	ctx, span := s.d.Tracer(ctx).Tracer().Start(ctx, "selfservice.strategy.profile.Strategy.PopulateSettingsMethod")
@@ -136,7 +134,7 @@ func (s *Strategy) Settings(ctx context.Context, w http.ResponseWriter, r *http.
 		return ctxUpdate, s.handleSettingsError(ctx, w, r, ctxUpdate, nil, p, err)
 	}
 
-	if err := s.dc.Decode(r, &p, option,
+	if err := decoderx.Decode(r, &p, option,
 		decoderx.HTTPDecoderAllowedMethods("POST", "GET"),
 		decoderx.HTTPDecoderSetValidatePayloads(true),
 		decoderx.HTTPDecoderJSONFollowsFormFormat(),
@@ -299,4 +297,19 @@ func (s *Strategy) newSettingsProfileDecoder(ctx context.Context, i *identity.Id
 
 func (s *Strategy) NodeGroup() node.UiNodeGroup {
 	return node.ProfileGroup
+}
+
+// SortForHydration sorts the strategies so that the profile strategy is always first.
+func SortForHydration(strats registration.Strategies) registration.Strategies {
+	sorted := make(registration.Strategies, len(strats))
+	copy(sorted, strats)
+
+	for i, strat := range sorted {
+		if strat.ID() == identity.CredentialsTypeProfile {
+			sorted = append([]registration.Strategy{strat}, append(sorted[:i], sorted[i+1:]...)...)
+			break
+		}
+	}
+
+	return sorted
 }

@@ -4,22 +4,22 @@
 package login
 
 import (
+	stderr "errors"
 	"net/http"
 
-	"github.com/pkg/errors"
-
 	"github.com/ory/kratos/identity"
+	"github.com/ory/kratos/session"
 )
 
 type UnifiedFormHydrator interface {
+	ID() identity.CredentialsType
 	PopulateLoginMethod(r *http.Request, requestedAAL identity.AuthenticatorAssuranceLevel, sr *Flow) error
 }
 
-type FormHydrator interface {
-	PopulateLoginMethodFirstFactorRefresh(r *http.Request, sr *Flow) error
+type AAL1FormHydrator interface {
+	ID() identity.CredentialsType
+	PopulateLoginMethodFirstFactorRefresh(r *http.Request, sr *Flow, sess *session.Session) error
 	PopulateLoginMethodFirstFactor(r *http.Request, sr *Flow) error
-	PopulateLoginMethodSecondFactor(r *http.Request, sr *Flow) error
-	PopulateLoginMethodSecondFactorRefresh(r *http.Request, sr *Flow) error
 
 	// PopulateLoginMethodIdentifierFirstCredentials populates the login form with the first factor credentials.
 	// This method is called when the login flow is set to identifier first. The method will receive information
@@ -37,7 +37,13 @@ type FormHydrator interface {
 	PopulateLoginMethodIdentifierFirstIdentification(r *http.Request, sr *Flow) error
 }
 
-var ErrBreakLoginPopulate = errors.New("skip rest of login form population")
+type AAL2FormHydrator interface {
+	ID() identity.CredentialsType
+	PopulateLoginMethodSecondFactor(r *http.Request, sr *Flow) error
+	PopulateLoginMethodSecondFactorRefresh(r *http.Request, sr *Flow) error
+}
+
+var ErrBreakLoginPopulate = stderr.New("skip rest of login form population")
 
 type FormHydratorOptions struct {
 	IdentityHint *identity.Identity

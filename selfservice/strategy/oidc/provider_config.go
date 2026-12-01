@@ -15,6 +15,19 @@ import (
 	"github.com/ory/x/urlx"
 )
 
+const (
+	// AccountLinkingModeVerifyWithExistingCredential requires the user to verify their identity
+	// with an existing credential before accounts are linked.
+	AccountLinkingModeVerifyWithExistingCredential = "confirm_with_existing_credential"
+	// AccountLinkingModeAutomatic silently links accounts if the provider verifies email ownership.
+	AccountLinkingModeAutomatic = "automatic"
+
+	// ProviderTypeApple is the provider type for Sign in with Apple.
+	ProviderTypeApple = "apple"
+	// ProviderTypeGoogle is the provider type for Sign in with Google.
+	ProviderTypeGoogle = "google"
+)
+
 type Configuration struct {
 	// ID is the provider's ID
 	ID string `json:"id"`
@@ -39,6 +52,8 @@ type Configuration struct {
 	// - dingtalk
 	// - linkedin
 	// - patreon
+	// - amazon
+	// - uaepass
 	Provider string `json:"provider"`
 
 	// Label represents an optional label which can be used in the UI generation.
@@ -73,9 +88,10 @@ type Configuration struct {
 	Tenant string `json:"microsoft_tenant"`
 
 	// SubjectSource is a flag which controls from which endpoint the subject identifier is taken by microsoft provider.
-	// Can be either `userinfo` or `me`.
+	// Can be either `userinfo` or `me` or `oid`.
 	// If the value is `userinfo` then the subject identifier is taken from sub field of userinfo standard endpoint response.
 	// If the value is `me` then the `id` field of https://graph.microsoft.com/v1.0/me response is taken as subject.
+	// If the value is `oid` then the the oid (Object ID) is taken to identify users across different services.
 	// The default is `userinfo`.
 	SubjectSource string `json:"subject_source"`
 
@@ -131,6 +147,19 @@ type Configuration struct {
 	// Instead of <base-url>/self-service/methods/oidc/callback/<provider>, you must use <base-url>/self-service/methods/oidc/callback
 	// (Note the missing <provider> path segment and no trailing slash).
 	PKCE string `json:"pkce"`
+
+	// FedCMConfigURL is the URL to the FedCM IdP configuration file.
+	// This is only effective in the Ory Network.
+	FedCMConfigURL string `json:"fedcm_config_url"`
+
+	// NetIDTokenOriginHeader contains the orgin header to be used when exchanging a
+	// NetID FedCM token for an ID token.
+	NetIDTokenOriginHeader string `json:"net_id_token_origin_header"`
+
+	// AccountLinkingMode controls how account conflicts are resolved for this provider.
+	// Possible values: "confirm_with_existing_credential" (default), "automatic".
+	// This is only effective in the Ory Network.
+	AccountLinkingMode string `json:"account_linking_mode,omitempty"`
 }
 
 func (p Configuration) Redir(public *url.URL) string {
@@ -140,12 +169,12 @@ func (p Configuration) Redir(public *url.URL) string {
 
 	if p.OrganizationID != "" {
 		route := RouteOrganizationCallback
-		route = strings.Replace(route, ":provider", p.ID, 1)
-		route = strings.Replace(route, ":organization", p.OrganizationID, 1)
+		route = strings.Replace(route, "{provider}", p.ID, 1)
+		route = strings.Replace(route, "{organization}", p.OrganizationID, 1)
 		return urlx.AppendPaths(public, route).String()
 	}
 
-	return urlx.AppendPaths(public, strings.Replace(RouteCallback, ":provider", p.ID, 1)).String()
+	return urlx.AppendPaths(public, strings.Replace(RouteCallback, "{provider}", p.ID, 1)).String()
 }
 
 type ConfigurationCollection struct {
@@ -180,7 +209,11 @@ var supportedProviders = map[string]func(config *Configuration, reg Dependencies
 	"patreon":     NewProviderPatreon,
 	"lark":        NewProviderLark,
 	"x":           NewProviderX,
+	"line":        NewProviderLineV21,
 	"jackson":     NewProviderJackson,
+	"fedcm-test":  NewProviderTestFedcm,
+	"amazon":      NewProviderAmazon,
+	"uaepass":     NewProviderUAEPass,
 }
 
 func (c ConfigurationCollection) Provider(id string, reg Dependencies) (Provider, error) {

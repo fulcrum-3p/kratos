@@ -26,7 +26,10 @@ import (
 	"github.com/ory/x/urlx"
 )
 
-var _ registration.Strategy = new(Strategy)
+var (
+	_ registration.Strategy     = new(Strategy)
+	_ registration.FormHydrator = new(Strategy)
+)
 
 // Update Registration Flow with Code Method
 //
@@ -67,8 +70,6 @@ func (p *updateRegistrationFlowWithCodeMethod) GetResend() string {
 	return p.Resend
 }
 
-func (s *Strategy) RegisterRegistrationRoutes(*x.RouterPublic) {}
-
 func (s *Strategy) HandleRegistrationError(ctx context.Context, r *http.Request, f *registration.Flow, body *updateRegistrationFlowWithCodeMethod, err error) error {
 	if errors.Is(err, flow.ErrCompletedByStrategy) {
 		return err
@@ -77,7 +78,7 @@ func (s *Strategy) HandleRegistrationError(ctx context.Context, r *http.Request,
 	if f != nil {
 		if body != nil {
 			action := f.AppendTo(urlx.AppendPaths(s.deps.Config().SelfPublicURL(ctx), registration.RouteSubmitFlow)).String()
-			for _, n := range container.NewFromJSON(action, node.CodeGroup, body.Traits, "traits").Nodes {
+			for _, n := range container.NewFromJSON(action, node.DefaultGroup, body.Traits, "traits").Nodes {
 				// we only set the value and not the whole field because we want to keep types from the initial form generation
 				f.UI.Nodes.SetValueAttribute(n.ID(), n.Attributes.GetValue())
 			}
@@ -89,8 +90,48 @@ func (s *Strategy) HandleRegistrationError(ctx context.Context, r *http.Request,
 	return err
 }
 
-func (s *Strategy) PopulateRegistrationMethod(r *http.Request, rf *registration.Flow) error {
-	return s.PopulateMethod(r, rf)
+func (s *Strategy) PopulateRegistrationMethod(r *http.Request, f *registration.Flow) error {
+	if !s.deps.Config().SelfServiceCodeStrategy(r.Context()).PasswordlessEnabled {
+		return nil
+	}
+
+	f.GetUI().Nodes.Append(nodeSubmitRegistration())
+
+	f.UI.SetCSRF(s.deps.GenerateCSRFToken(r))
+	return nil
+}
+
+func (s *Strategy) PopulateRegistrationMethodCredentials(r *http.Request, f *registration.Flow, options ...registration.FormHydratorModifier) error {
+	if !s.deps.Config().SelfServiceCodeStrategy(r.Context()).PasswordlessEnabled {
+		return nil
+	}
+
+	f.GetUI().Nodes.RemoveMatching(nodeRegistrationResendNode())
+	f.GetUI().Nodes.RemoveMatching(nodeRegistrationSelectCredentialsNode())
+	f.GetUI().Nodes.RemoveMatching(nodeContinueButton())
+	f.GetUI().Nodes.RemoveMatching(nodeCodeInputFieldHidden())
+	f.GetUI().Nodes.RemoveMatching(nodeCodeInputField())
+
+	f.GetUI().Nodes.Append(nodeSubmitRegistration())
+
+	f.UI.SetCSRF(s.deps.GenerateCSRFToken(r))
+	return nil
+}
+
+func (s *Strategy) PopulateRegistrationMethodProfile(r *http.Request, f *registration.Flow, options ...registration.FormHydratorModifier) error {
+	if !s.deps.Config().SelfServiceCodeStrategy(r.Context()).PasswordlessEnabled {
+		return nil
+	}
+
+	f.GetUI().Nodes.RemoveMatching(nodeSubmitRegistration())
+	f.GetUI().Nodes.RemoveMatching(nodeRegistrationResendNode())
+	f.GetUI().Nodes.RemoveMatching(nodeRegistrationSelectCredentialsNode())
+	f.GetUI().Nodes.RemoveMatching(nodeContinueButton())
+	f.GetUI().Nodes.RemoveMatching(nodeCodeInputFieldHidden())
+	f.GetUI().Nodes.RemoveMatching(nodeCodeInputField())
+
+	f.UI.SetCSRF(s.deps.GenerateCSRFToken(r))
+	return nil
 }
 
 func (s *Strategy) validateTraits(ctx context.Context, traits json.RawMessage, i *identity.Identity) error {
@@ -137,8 +178,13 @@ func (s *Strategy) Register(w http.ResponseWriter, r *http.Request, f *registrat
 		return err
 	}
 
+	ds, err := f.IdentitySchema.URL(ctx, s.deps.Config())
+	if err != nil {
+		return err
+	}
+
 	var p updateRegistrationFlowWithCodeMethod
-	if err := registration.DecodeBody(&p, r, s.dx, s.deps.Config(), registrationSchema); err != nil {
+	if err := registration.DecodeBody(&p, r, registrationSchema, ds); err != nil {
 		return s.HandleRegistrationError(ctx, r, f, &p, err)
 	}
 
@@ -192,7 +238,7 @@ func (s *Strategy) registrationSendEmail(ctx context.Context, w http.ResponseWri
 
 	// kratos only supports `email` identifiers at the moment with the code method
 	// this is validated in the identity validation step above
-	if err := s.deps.CodeSender().SendCode(ctx, f, i, addresses...); err != nil {
+	if err := s.deps.CodeSender().SendCode(ctx, f, i, r.Header, addresses...); err != nil {
 		return errors.WithStack(err)
 	}
 
@@ -209,6 +255,14 @@ func (s *Strategy) registrationSendEmail(ctx context.Context, w http.ResponseWri
 	f.Active = identity.CredentialsTypeCodeAuth
 	if err := s.deps.RegistrationFlowPersister().UpdateRegistrationFlow(ctx, f); err != nil {
 		return errors.WithStack(err)
+	}
+
+	if f.OAuth2LoginChallenge != "" {
+		hlr, err := s.deps.Hydra().GetLoginRequest(ctx, string(f.OAuth2LoginChallenge))
+		if err != nil {
+			return errors.WithStack(err)
+		}
+		f.HydraLoginRequest = hlr
 	}
 
 	if x.IsJSONRequest(r) {
@@ -244,7 +298,32 @@ func (s *Strategy) registrationVerifyCode(ctx context.Context, f *registration.F
 
 	// Step 2: Check if the flow traits match the identity traits
 	for _, n := range container.NewFromJSON("", node.DefaultGroup, p.Traits, "traits").Nodes {
-		if f.GetUI().GetNodes().Find(n.ID()).Attributes.GetValue() != n.Attributes.GetValue() {
+		ui := f.GetUI()
+		if ui == nil {
+			continue
+		}
+
+		nodes := ui.GetNodes()
+		if nodes == nil {
+			continue
+		}
+
+		node := nodes.Find(n.ID())
+		if node == nil {
+			continue
+		}
+
+		nodeAttrs := node.Attributes
+		if nodeAttrs == nil {
+			continue
+		}
+
+		nAttrs := n.Attributes
+		if nAttrs == nil {
+			continue
+		}
+
+		if nodeAttrs.GetValue() != nAttrs.GetValue() {
 			return errors.WithStack(schema.NewTraitsMismatch())
 		}
 	}
@@ -262,7 +341,7 @@ func (s *Strategy) registrationVerifyCode(ctx context.Context, f *registration.F
 	if err := s.verifyAddress(ctx, i, Address{
 		To:  registrationCode.Address,
 		Via: registrationCode.AddressType,
-	}); err != nil {
+	}, false); err != nil {
 		return err
 	}
 

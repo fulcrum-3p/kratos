@@ -8,8 +8,12 @@ import (
 	"net/http"
 	"net/url"
 
+	"github.com/ory/kratos/x/nosurfx"
+
 	"github.com/ory/kratos/driver/config"
 
+	"github.com/ory/x/httpx"
+	"github.com/ory/x/logrusx"
 	"github.com/ory/x/urlx"
 
 	"github.com/ory/kratos/x"
@@ -18,9 +22,9 @@ import (
 type (
 	managerDependencies interface {
 		PersistenceProvider
-		x.LoggingProvider
-		x.WriterProvider
-		x.CSRFTokenGeneratorProvider
+		logrusx.Provider
+		httpx.WriterProvider
+		nosurfx.CSRFTokenGeneratorProvider
 		config.Provider
 	}
 

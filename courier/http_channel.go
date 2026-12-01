@@ -7,14 +7,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-
-	"github.com/tidwall/gjson"
+	"io"
+	"time"
 
 	"github.com/pkg/errors"
 
+	"github.com/ory/x/httpx"
+	"github.com/ory/x/logrusx"
+
 	"github.com/ory/kratos/courier/template"
 	"github.com/ory/kratos/request"
-	"github.com/ory/kratos/x"
 	"github.com/ory/x/jsonnetsecure"
 	"github.com/ory/x/otelx"
 )
@@ -22,13 +24,13 @@ import (
 type (
 	httpChannel struct {
 		id            string
-		requestConfig json.RawMessage
+		requestConfig *request.Config
 		d             channelDependencies
 	}
 	channelDependencies interface {
-		x.TracingProvider
-		x.LoggingProvider
-		x.HTTPClientProvider
+		otelx.Provider
+		logrusx.Provider
+		httpx.ClientProvider
 		jsonnetsecure.VMProvider
 		ConfigProvider
 	}
@@ -36,7 +38,7 @@ type (
 
 var _ Channel = new(httpChannel)
 
-func newHttpChannel(id string, requestConfig json.RawMessage, d channelDependencies) *httpChannel {
+func newHttpChannel(id string, requestConfig *request.Config, d channelDependencies) *httpChannel {
 	return &httpChannel{
 		id:            id,
 		requestConfig: requestConfig,
@@ -49,12 +51,15 @@ func (c *httpChannel) ID() string {
 }
 
 type httpDataModel struct {
-	Recipient    string                `json:"recipient"`
-	Subject      string                `json:"subject"`
-	Body         string                `json:"body"`
-	TemplateType template.TemplateType `json:"template_type"`
-	TemplateData Template              `json:"template_data"`
-	MessageType  string                `json:"message_type"`
+	Recipient string `json:"recipient"`
+	Subject   string `json:"subject"`
+	Body      string `json:"body"`
+	// HTMLBody optionally contains the HTML version of an email template when available.
+	HTMLBody       string                `json:"html_body,omitempty"`
+	TemplateType   template.TemplateType `json:"template_type"`
+	TemplateData   Template              `json:"template_data"`
+	MessageType    string                `json:"message_type"`
+	RequestHeaders json.RawMessage       `json:"request_headers"`
 }
 
 func (c *httpChannel) Dispatch(ctx context.Context, msg Message) (err error) {
@@ -72,13 +77,16 @@ func (c *httpChannel) Dispatch(ctx context.Context, msg Message) (err error) {
 	}
 
 	td := httpDataModel{
-		Recipient:    msg.Recipient,
-		Subject:      msg.Subject,
-		Body:         msg.Body,
-		TemplateType: msg.TemplateType,
-		TemplateData: tmpl,
-		MessageType:  msg.Type.String(),
+		Recipient:      msg.Recipient,
+		Subject:        msg.Subject,
+		Body:           msg.Body,
+		TemplateType:   msg.TemplateType,
+		TemplateData:   tmpl,
+		RequestHeaders: msg.RequestHeaders,
+		MessageType:    msg.Type.String(),
 	}
+
+	c.tryPopulateHTMLBody(ctx, tmpl, &td)
 
 	req, err := builder.BuildRequest(ctx, td)
 	if err != nil {
@@ -86,13 +94,19 @@ func (c *httpChannel) Dispatch(ctx context.Context, msg Message) (err error) {
 	}
 	req = req.WithContext(ctx)
 
-	res, err := c.d.HTTPClient(ctx).Do(req)
+	res, err := c.d.HTTPClient(ctx,
+		// fail fast and let the courier retry if needed instead of blocking the queue
+		httpx.ResilientClientWithMaxRetry(0),
+		httpx.ResilientClientWithConnectionTimeout(10*time.Second),
+	).Do(req)
 	if err != nil {
 		return errors.WithStack(err)
 	}
+	defer func() { _ = res.Body.Close() }()
+	res.Body = io.NopCloser(io.LimitReader(res.Body, 1024))
 
 	logger := c.d.Logger().
-		WithField("http_server", gjson.GetBytes(c.requestConfig, "url").String()).
+		WithField("http_server", c.requestConfig.URL).
 		WithField("message_id", msg.ID).
 		WithField("message_nid", msg.NID).
 		WithField("message_type", msg.Type).
@@ -108,10 +122,26 @@ func (c *httpChannel) Dispatch(ctx context.Context, msg Message) (err error) {
 		"unable to dispatch mail delivery because upstream server replied with status code %d",
 		res.StatusCode,
 	)
+
+	body, _ := io.ReadAll(res.Body)
 	logger.
 		WithError(err).
+		WithField("http_response_body", string(body)).
 		Error("sending mail via HTTP failed.")
+
 	return errors.WithStack(err)
+}
+
+func (c *httpChannel) tryPopulateHTMLBody(ctx context.Context, tmpl Template, td *httpDataModel) {
+	if emailTmpl, ok := tmpl.(EmailTemplate); ok {
+		// Only get the HTML body from the template; plaintext body comes from msg.Body
+		// to maintain backward compatibility with existing behavior
+		if htmlBody, err := emailTmpl.EmailBody(ctx); err != nil {
+			c.d.Logger().WithError(err).Error("Unable to get email HTML body from template.")
+		} else {
+			td.HTMLBody = htmlBody
+		}
+	}
 }
 
 func newTemplate(d template.Dependencies, msg Message) (Template, error) {
