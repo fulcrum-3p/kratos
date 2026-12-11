@@ -16,5 +16,10 @@
     "prettier-plugin-packagejson": "2.2.18",
     "process": "0.11.10",
     "wait-on": "8.0.1"
+  },
+  "overrides": {
+    "@openapitools/openapi-generator-cli": {
+      "glob": "14.0.6"
+    }
   }
 }
